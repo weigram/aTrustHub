@@ -584,6 +584,9 @@ type probeResult struct {
 	// Skip marks a target this helper cannot test (only TCP-tunnel resources
 	// can be probed), so the caller does not count it as a failure.
 	Skip bool `json:"skip,omitempty"`
+	// Fallback names how a result was obtained when it was not the TCP dial:
+	// "dns" for the resolver-based check used by L3-only resources.
+	Fallback string `json:"fallback,omitempty"`
 }
 
 // serveProbes answers one probe at a time: the request file carries
@@ -643,9 +646,31 @@ func answerProbe(h *hub, id, name, addr string) probeResult {
 	conn, err := p.stack.DialTCP(ctx, &net.TCPAddr{IP: ip, Port: port})
 	if err != nil {
 		if errors.Is(err, client.ErrResourceNotFound) {
-			res.Skip = true
-			res.Error = "该地址不走 TCP 隧道，无法用连接探测"
-			return res
+			// L3-only resource: a TCP dial cannot test it. Two fallbacks:
+			//  1. the point's own DNS resolver (through its tunnel);
+			//  2. an ICMP echo through the L3 path when DNS cannot be used.
+			if coast, ok := p.dns.(dnsProber); ok {
+				if derr := coast.Probe(ctx); derr == nil {
+					res.OK = true
+					res.MS = time.Since(start).Milliseconds()
+					res.Fallback = "dns"
+					return res
+				} else {
+					log.Printf("point %s: DNS 兜底探测失败，尝试 ICMP 探测：%v", name, derr)
+				}
+			}
+			icmpCtx, icmpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ierr := p.stack.ProbeL3(icmpCtx, ip)
+			icmpCancel()
+			if ierr == nil {
+				res.OK = true
+				res.MS = time.Since(start).Milliseconds()
+				res.Fallback = "icmp"
+				return res
+			} else {
+				res.Error = "DNS 与 ICMP 兜底探测均失败：" + ierr.Error()
+				return res
+			}
 		}
 		res.Error = err.Error()
 		return res
@@ -654,6 +679,12 @@ func answerProbe(h *hub, id, name, addr string) probeResult {
 	res.OK = true
 	res.MS = time.Since(start).Milliseconds()
 	return res
+}
+
+// dnsProber is implemented by a point's DNS server (service.DNSServer): the
+// fallback health check for resources the TCP tunnel cannot dial.
+type dnsProber interface {
+	Probe(ctx context.Context) error
 }
 
 // rangePrefixes returns the minimal CIDR blocks covering [lo, hi].

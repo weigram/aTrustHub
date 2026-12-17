@@ -154,7 +154,9 @@ type AccessPoint struct {
 }
 
 // defaultMonitorInterval is how often the session is probed when unset.
-const defaultMonitorInterval = 300
+// 300s left a session that had just been taken over looking valid for five
+// minutes; 120s still keeps the portal load low.
+const defaultMonitorInterval = 120
 
 // MonitorEnabled reports whether session validity monitoring is on. Existing
 // configurations have no value stored, and those default to on.

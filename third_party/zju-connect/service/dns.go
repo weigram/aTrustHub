@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
@@ -108,4 +110,39 @@ func ServeDNS(bindAddr string, dnsServer DNSServer) {
 	} else {
 		log.Println("DNS server closed")
 	}
+}
+
+// Probe asks this point's resolver for a public name through its own DNS path.
+// It is the fallback health check for resources the TCP tunnel cannot dial
+// (L3-only entries): a real answer proves the tunnel can still carry traffic,
+// while a TCP dial would be refused as "not a TCP resource".
+func (d DNSServer) Probe(ctx context.Context) error {
+	if d.resolver == nil {
+		return errors.New("DNS 解析器未就绪")
+	}
+	var firstErr error
+	try := func(r *net.Resolver) bool {
+		if r == nil {
+			return false
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := r.LookupIP(lookupCtx, "ip4", "www.baidu.com"); err == nil {
+			return true
+		} else if firstErr == nil {
+			firstErr = err
+		}
+		return false
+	}
+	// Through the tunnel: try the remote UDP resolver, then TCP.
+	if udp, err := d.resolver.RemoteUDPResolver(); err == nil && try(udp) {
+		return nil
+	}
+	if tcp, err := d.resolver.RemoteTCPResolver(); err == nil && try(tcp) {
+		return nil
+	}
+	if firstErr == nil {
+		firstErr = errors.New("远程 DNS 不可用")
+	}
+	return firstErr
 }

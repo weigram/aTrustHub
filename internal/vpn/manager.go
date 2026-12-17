@@ -234,6 +234,9 @@ type endpoint struct {
 	aliveRetryAt time.Time
 	// retryStep counts login retries after the session was taken over.
 	retryStep int
+	// retryAt is when the next automatic reconnect is scheduled. Kept so the
+	// backoff is observable (and testable) without waiting out the timer.
+	retryAt time.Time
 }
 
 // NewManager returns a manager that uses connector to log in and creds to
@@ -670,6 +673,11 @@ func (m *Manager) watch(id string, gen int, sess Session) {
 // reconnectAfter logs a point back in after a pause, unless the user
 // changed its state meanwhile.
 func (m *Manager) reconnectAfter(id string, delay time.Duration) {
+	m.mu.Lock()
+	if ep := m.points[id]; ep != nil {
+		ep.retryAt = time.Now().Add(delay)
+	}
+	m.mu.Unlock()
 	go func() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
@@ -1214,7 +1222,14 @@ func (m *Manager) checkSessions() {
 	if !m.closed {
 		for _, id := range m.order {
 			ep := m.points[id]
-			if ep == nil || ep.state != StateOnline {
+			if ep == nil {
+				continue
+			}
+			// 会话已判定失效（aliveFails>0）但还没复核的点也要继续被选中：
+			// 第一次失败时 state 已经改成 Error（页面不再显示在线），若不
+			// 继续复核，markInvalid 永远不会触发。
+			pending := ep.aliveFails > 0 && ep.state == StateError
+			if ep.state != StateOnline && !pending {
 				continue
 			}
 			if !ep.cfg.MonitorEnabled() {
@@ -1283,7 +1298,9 @@ func (m *Manager) checkSession(id, name string, sess Session) {
 
 	m.mu.Lock()
 	ep := m.points[id]
-	if ep == nil || ep.state != StateOnline || (sess != nil && ep.sess != sess) {
+	// 会话失效待复核的点（aliveFails>0 且 state 已是 Error）也要继续接收结果。
+	pending := ep != nil && ep.aliveFails > 0 && ep.state == StateError
+	if ep == nil || (ep.state != StateOnline && !pending) || (sess != nil && ep.sess != sess) {
 		m.mu.Unlock()
 		return
 	}
@@ -1302,6 +1319,11 @@ func (m *Manager) checkSession(id, name string, sess Session) {
 		ep.aliveFails = 0
 		ep.aliveRetryAt = time.Time{}
 		ep.retryStep = 0
+		if ep.state == StateError && ep.errMsg != "" && strings.HasPrefix(ep.errMsg, "会话已失效：") {
+			// 上一次是误报：恢复在线状态。
+			ep.state = StateOnline
+			ep.errMsg = ""
+		}
 		m.mu.Unlock()
 		// A confirmed-good session is the best thing to keep on disk: it is
 		// what a later login resumes instead of asking for a new QR code.
@@ -1336,6 +1358,16 @@ func (m *Manager) checkSession(id, name string, sess Session) {
 		// 单点登录的重连需要用户在浏览器里操作，自动重连只会莫名弹出窗口。
 		auto := m.settings.AutoReconnect && !m.closed &&
 			model.AuthMode(ep.cfg.AuthMode) != model.AuthModeSSO
+		// The page must stop saying "在线" the moment the server says the
+		// session is gone: revealing it a second failed probe later leaves the
+		// user staring at a green badge that lies. The tunnel is torn down
+		// only once two probes agree, so a single hiccup cannot drop a
+		// working connection.
+		wasOnline := ep.state == StateOnline
+		if !final && wasOnline {
+			ep.state = StateError
+			ep.errMsg = "会话已失效：" + reason + "（10 秒后复核）"
+		}
 		m.mu.Unlock()
 		m.logf("[%s] %s（第 %d 次）", name, reason, ep.aliveFails)
 		if final {
@@ -1364,13 +1396,12 @@ func (m *Manager) probeSavedSession(ctx context.Context, id string) (AliveStatus
 	dir := m.dataDir
 	var server string
 	var port int
-	if ep != nil {
-		server, port = ep.cfg.Server, ep.cfg.Port
-	}
-	m.mu.RUnlock()
 	if ep == nil {
+		m.mu.RUnlock()
 		return AliveStatus{}, errors.New("接入点不存在")
 	}
+	server, port = ep.cfg.Server, ep.cfg.Port
+	m.mu.RUnlock()
 	data, err := os.ReadFile(filepath.Join(dir, "atrust", id+".json"))
 	if err != nil {
 		return AliveStatus{}, fmt.Errorf("读取会话文件：%w", err)
@@ -1451,18 +1482,36 @@ func (m *Manager) SetTunServed(ids []string) {
 			ep.tunServed = true
 			ep.aliveState = "由 TUN 接管"
 			ep.aliveErr = ""
+			// 接管后下一轮巡检要立刻跑：否则旧的 aliveAt 会让新会话被
+			// 「距上次检测不足一个周期」跳过，刚接管时的失效要等整整一个周期。
+			ep.aliveAt = time.Time{}
+			ep.aliveRetryAt = time.Time{}
+			ep.aliveFails = 0
 			ep.tunnelState = ""
 			ep.tunnelErr = ""
 			ep.tunnelFails = 0
 		case !want && ep.tunServed:
 			// TUN no longer carries it: log in again so the point gets its
 			// own tunnel back (a fresh proxy is created with that session).
+			//
+			// The point has no tunnel and no local session any more (both
+			// were handed to the helper), so it must not stay StateOnline:
+			// Connect() would skip a point that is already online, leaving a
+			// zombie that showed "在线" with no tunnel and no session check.
 			ep.tunServed = false
+			ep.sess = nil
 			ep.aliveState = ""
+			ep.aliveAt = time.Time{}
+			ep.aliveRetryAt = time.Time{}
+			ep.aliveFails = 0
 			ep.tunnelState = ""
 			ep.tunnelErr = ""
 			ep.tunnelFails = 0
 			if ep.state == StateOnline {
+				// Leave state non-online so Connect() does not skip it.
+				// (Connect() refuses both StateOnline and StateConnecting.)
+				ep.state = StateOffline
+				ep.errMsg = ""
 				reconnect = append(reconnect, id)
 			}
 		}
@@ -1640,12 +1689,17 @@ func (m *Manager) healthLoop() {
 	}
 }
 
-// probeAll runs the idle business probe. A point is only probed when it has
-// not carried a real connection for one health interval, so a busy tunnel is
-// never charged for a probe it does not need. The probe dials an address of
-// the point's own applications, which is what the tunnel exists for and what
-// keeps the aTrust session active; only points without a usable address fall
-// back to the tunnel's DNS.
+// probeAll runs the periodic heartbeat. Every info.Seconds (HealthIntervalSec)
+// each online point is probed once, whether or not it carried real traffic:
+// a busy tunnel can still be half dead (one direction or one session gone), and
+// a fully idle tunnel is the one most likely to be dropped by the server. The
+// probe dials an address of the point's own applications, which is what the
+// tunnel exists for and what keeps the aTrust session active; only points
+// without a usable address fall back to the tunnel's DNS.
+//
+// The period is only about how often to probe. "How long has this tunnel been
+// idle" is no longer a separate knob: it must not be able to suppress the
+// heartbeat, which is exactly what made busy tunnels never probed.
 func (m *Manager) probeAll(autoReconnect bool) {
 	type probe struct {
 		id     string
@@ -1655,30 +1709,25 @@ func (m *Manager) probeAll(autoReconnect bool) {
 		useDNS bool
 	}
 	var probes []probe
-	idleAfter := time.Duration(0)
+	period := time.Duration(0)
 	m.mu.RLock()
 	if m.settings.HealthIntervalSec > 0 {
-		idleAfter = time.Duration(m.settings.HealthIntervalSec) * time.Second
+		period = time.Duration(m.settings.HealthIntervalSec) * time.Second
 	}
+	// A probe every period per point. After a failure retry sooner, so a dead
+	// tunnel is noticed in seconds rather than a full period.
+	const retryAfter = 10 * time.Second
 	for _, id := range m.order {
 		ep := m.points[id]
 		if ep == nil || ep.state != StateOnline || ep.sess == nil {
 			continue
 		}
-		// A tunnel that just carried traffic is demonstrably alive; probing it
-		// only adds load and noise. A tunnel that already failed is retried
-		// quickly, so a dead one is noticed in seconds rather than minutes.
 		if ep.tunnelFails > 0 {
-			if time.Since(ep.lastProbe) < 10*time.Second {
+			if time.Since(ep.lastProbe) < retryAfter {
 				continue
 			}
-		} else {
-			if !ep.lastTraffic.IsZero() && time.Since(ep.lastTraffic) < idleAfter {
-				continue
-			}
-			if time.Since(ep.lastProbe) < idleAfter {
-				continue
-			}
+		} else if time.Since(ep.lastProbe) < period {
+			continue
 		}
 		target := keepAliveTarget(ep.info.Apps)
 		useDNS := false
@@ -1795,8 +1844,12 @@ func (m *Manager) markTunnelDead(id, reason string) {
 	ep.tunnelState = "dead"
 	ep.tunnelErr = reason
 	ep.tunnelFails = 0
-	if rebuilds > 3 {
-		ep.errMsg = "隧道已失效（登录仍有效），但已连续重建 3 次仍未恢复；请检查网络或手动重新登录"
+	// Exponential backoff instead of giving up after a fixed number of
+	// rebuilds: a tunnel that dies every few minutes is retried less and less
+	// often, while a one-off drop is rebuilt within seconds.
+	delay := tunnelRebuildDelay(rebuilds)
+	if rebuilds > len(tunnelRebuildDelays) {
+		ep.errMsg = "隧道已失效（登录仍有效），多次自动重建仍未恢复；请检查网络或手动重新登录"
 	}
 	m.mu.Unlock()
 
@@ -1808,13 +1861,31 @@ func (m *Manager) markTunnelDead(id, reason string) {
 			_ = c.sess.Close()
 		}
 	}
-	m.logf("[%s] %s；重建隧道（第 %d 次）", name, reason, rebuilds)
+	m.logf("[%s] %s；重建隧道（第 %d 次，%s 后重试）", name, reason, rebuilds, delay.Round(time.Second))
 	m.changed()
-	if rebuilds > 3 {
+	if rebuilds > len(tunnelRebuildDelays) {
 		m.logf("[%s] 已连续自动重建 %d 次仍失败，停止自动重试", name, rebuilds)
 		return
 	}
-	m.retryLogin(id, "隧道失效")
+	m.reconnectAfter(id, delay)
+}
+
+// tunnelRebuildDelays is the backoff between automatic tunnel rebuilds: a
+// single failure is retried almost at once, then progressively slower.
+var tunnelRebuildDelays = []time.Duration{
+	5 * time.Second, 15 * time.Second, 30 * time.Second,
+	time.Minute, 2 * time.Minute, 5 * time.Minute,
+}
+
+func tunnelRebuildDelay(rebuilds int) time.Duration {
+	if rebuilds < 1 {
+		return tunnelRebuildDelays[0]
+	}
+	i := rebuilds - 1
+	if i >= len(tunnelRebuildDelays) {
+		i = len(tunnelRebuildDelays) - 1
+	}
+	return tunnelRebuildDelays[i]
 }
 
 // SetTunnelState lets a caller that owns the tunnel (the global TUN helper)

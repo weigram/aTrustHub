@@ -39,10 +39,37 @@ func startHelper(helper string, args []string, launchLog string) error {
 // ensureHelperPrivilege registers the elevated scheduled task once, so later
 // starts need no UAC prompt. schtasks caps its /TR argument at 261 characters,
 // which our command line exceeds, so the task is registered from PowerShell.
+// buildTaskScript returns the PowerShell that registers the elevated task.
+// The explicit settings matter: Windows' default does not start the task on
+// battery and stops it when unplugged, which left the helper Queued forever on
+// a laptop and produced no tun.log at all.
+func buildTaskScript(helper string, args []string) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$action = New-ScheduledTaskAction -Execute '%s' -Argument '%s'
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+# Without explicit settings Windows applies its default, which is
+# DisallowStartIfOnBatteries=true / StopIfGoingOnBatteries=true: on a laptop
+# the task then sits Queued forever and the helper never starts.
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName '%s' -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+`,
+		strings.ReplaceAll(helper, "'", "''"),
+		strings.ReplaceAll(buildArgumentLine(args), "'", "''"),
+		tunTaskName)
+}
+
+// taskSettingsVersion is bumped whenever the registered task's settings
+// change, so an existing install re-registers once instead of keeping the old
+// settings (for example a task that only starts on AC power).
+const taskSettingsVersion = "v2-battery"
+
 func (a *app) ensureHelperPrivilege(helper string, args []string) error {
 	cmdline := buildCommandLine(helper, args)
 	marker := taskMarker(a.dir)
-	if b, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(b)) == cmdline {
+	// The marker carries the settings version: a task registered before the
+	// battery fix must be re-registered, not silently reused.
+	signed := taskSettingsVersion + "\n" + cmdline
+	if b, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(b)) == signed {
 		if newCmd("schtasks", "/Query", "/TN", tunTaskName).Run() == nil {
 			return nil
 		}
@@ -50,14 +77,7 @@ func (a *app) ensureHelperPrivilege(helper string, args []string) error {
 
 	// The script quotes everything once; PowerShell registers it elevated.
 	ps1 := filepath.Join(a.dir, "tun-task.ps1")
-	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute '%s' -Argument '%s'
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName '%s' -Action $action -Principal $principal -Force | Out-Null
-`,
-		strings.ReplaceAll(helper, "'", "''"),
-		strings.ReplaceAll(buildArgumentLine(args), "'", "''"),
-		tunTaskName)
+	script := buildTaskScript(helper, args)
 	if err := os.WriteFile(ps1, []byte(script), 0o644); err != nil {
 		return err
 	}
@@ -76,7 +96,7 @@ Register-ScheduledTask -TaskName '%s' -Action $action -Principal $principal -For
 	if newCmd("schtasks", "/Query", "/TN", tunTaskName).Run() != nil {
 		return fmt.Errorf("计划任务未创建成功")
 	}
-	_ = os.WriteFile(marker, []byte(cmdline+"\n"), 0o600)
+	_ = os.WriteFile(marker, []byte(signed+"\n"), 0o600)
 	return nil
 }
 

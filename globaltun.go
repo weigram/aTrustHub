@@ -632,6 +632,9 @@ func (a *app) stopTUNQuiet() {
 // tunnel. TUN completes the TCP handshake locally, so a plain dial reports
 // success in a couple of milliseconds even when nothing is reachable; only the
 // helper can tell the truth.
+// probeTunnel asks the helper to dial addr through pointName's tunnel. The
+// last return is skip (helper cannot test this target). A result the helper
+// obtained by its DNS fallback (L3-only resources) counts as a normal answer.
 func (a *app) probeTunnel(pointName, addr string, wait time.Duration) (bool, int64, string, bool, bool) {
 	a.probeMu.Lock()
 	defer a.probeMu.Unlock()

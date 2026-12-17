@@ -1884,7 +1884,7 @@ func (a *app) openNewEditor() {
 		inPool:        true,
 		autoConnect:   false,
 		monitor:       true,
-		monitorEvery:  "300",
+		monitorEvery:  "120",
 		secretStore:   secretStoreLabel(a.cfg.Settings.SecretStore),
 	}
 }
@@ -2001,7 +2001,7 @@ func (a *app) saveEditor() {
 	if every, err := strconv.Atoi(strings.TrimSpace(d.monitorEvery)); err == nil && every > 0 {
 		p.MonitorInterval = every
 	} else {
-		p.MonitorInterval = 300
+		p.MonitorInterval = 120
 	}
 	p.Normalize()
 	if p.ID == "" {

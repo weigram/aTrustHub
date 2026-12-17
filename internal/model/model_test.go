@@ -38,8 +38,8 @@ func TestMonitorDefaults(t *testing.T) {
 	if !p.MonitorEnabled() {
 		t.Fatal("未设置时应默认开启监测")
 	}
-	if p.MonitorIntervalSeconds() != 300 {
-		t.Fatalf("默认间隔应为 300 秒，实际 %d", p.MonitorIntervalSeconds())
+	if p.MonitorIntervalSeconds() != 120 {
+		t.Fatalf("默认间隔应为 120 秒，实际 %d", p.MonitorIntervalSeconds())
 	}
 	off := false
 	p.Monitor = &off

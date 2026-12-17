@@ -17,8 +17,21 @@ type tunKeepAlive struct {
 	fails map[string]int
 	last  time.Time
 	// rebuilds records automatic TUN rebuilds, so a tunnel that keeps dying
-	// cannot restart the helper forever.
+	// cannot restart the helper forever. They are spaced out by an exponential
+	// backoff: a tunnel that dies every minute is retried less and less often
+	// instead of being restarted endlessly.
 	rebuilds []time.Time
+	// nextRebuildAt is the earliest time the next rebuild may happen.
+	nextRebuildAt time.Time
+	// backoffStep counts consecutive rebuilds since the last healthy probe.
+	backoffStep int
+}
+
+// tunRebuildBackoff is the wait before each successive rebuild after a tunnel
+// kept failing. Beyond the last entry the last wait repeats.
+var tunRebuildBackoff = []time.Duration{
+	time.Second, 15 * time.Second, 30 * time.Second, time.Minute,
+	2 * time.Minute, 5 * time.Minute,
 }
 
 func (k *tunKeepAlive) shouldRun(now time.Time) bool {
@@ -58,25 +71,34 @@ func (k *tunKeepAlive) failsFor(id string) int {
 	return k.fails[id]
 }
 
-// mayRebuild allows a bounded number of automatic rebuilds in a window.
+// mayRebuild reports whether a rebuild is allowed now. It is bounded by an
+// exponential backoff, so a tunnel that keeps dying cannot restart the helper
+// forever while a single failure is retried quickly.
 func (k *tunKeepAlive) mayRebuild(now time.Time) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	cut := now.Add(-15 * time.Minute)
-	kept := k.rebuilds[:0]
-	for _, at := range k.rebuilds {
-		if at.After(cut) {
-			kept = append(kept, at)
-		}
-	}
-	k.rebuilds = kept
-	return len(kept) < 3
+	return !now.Before(k.nextRebuildAt)
 }
 
 func (k *tunKeepAlive) noteRebuild(now time.Time) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.rebuilds = append(k.rebuilds, now)
+	step := k.backoffStep
+	if step >= len(tunRebuildBackoff) {
+		step = len(tunRebuildBackoff) - 1
+	}
+	k.nextRebuildAt = now.Add(tunRebuildBackoff[step])
+	k.backoffStep++
+}
+
+// noteHealthy clears the backoff after a probe succeeds: the tunnel proved
+// itself, so a later failure starts from the shortest wait again.
+func (k *tunKeepAlive) noteHealthy() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.backoffStep = 0
+	k.nextRebuildAt = time.Time{}
 }
 
 func (k *tunKeepAlive) reset() {
@@ -84,6 +106,8 @@ func (k *tunKeepAlive) reset() {
 	defer k.mu.Unlock()
 	k.fails = map[string]int{}
 	k.last = time.Time{}
+	k.backoffStep = 0
+	k.nextRebuildAt = time.Time{}
 }
 
 // keepAliveTarget picks one address to dial for a point: a host that is a real
@@ -151,6 +175,7 @@ func (a *app) checkTunnels() {
 			}
 			if ok {
 				a.keepAlive.result(id, true)
+				a.keepAlive.noteHealthy()
 				a.mgr.SetTunnelState(id, "", "")
 				return
 			}

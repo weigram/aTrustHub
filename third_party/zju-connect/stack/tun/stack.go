@@ -54,6 +54,9 @@ type Stack struct {
 	// AccessLogVia, when set, is used for locally redirected connections so
 	// the log can show where the mapping actually sent them.
 	AccessLogVia func(target string, port int, ok bool, via string)
+	// l3Prober matches ICMP echo replies back to in-flight L3 probes. It lets
+	// an L3-only resource (which the TCP tunnel cannot dial) still be checked.
+	l3Prober *l3Prober
 }
 
 // SetupRedirects installs the local redirect table. Keys are "ip:port", or
@@ -110,6 +113,9 @@ func (s *Stack) SetupIPPool(ipPool *ippool.IPPool[[]client.DomainResource]) {
 }
 
 func (s *Stack) Run() {
+	if s.l3Prober == nil {
+		s.l3Prober = newL3Prober()
+	}
 	// A panic here used to kill the helper while the system was already
 	// pointed at its DNS and routes, which left the machine offline. Report
 	// and unwind instead: the helper's shutdown path then restores DNS.
@@ -151,6 +157,12 @@ func (s *Stack) Run() {
 			}
 			log.DebugPrintf("Recv: read %d bytes", n)
 			log.DebugDumpHex(buf[:n])
+
+			// A reply to one of our own L3 probes completes that probe and is
+			// not forwarded to the TUN device.
+			if s.l3Prober != nil && s.l3Prober.reply(buf[:n]) {
+				continue
+			}
 
 			err = s.endpoint.Write(buf[:n])
 			if err != nil {
