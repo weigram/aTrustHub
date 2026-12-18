@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"context"
+	"net"
 	"errors"
 	"strings"
 	"testing"
@@ -406,5 +407,46 @@ func TestSessionInvalidStillRechecksAfterFirstFailure(t *testing.T) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		return m.points["a"].aliveFails >= 2
+	})
+}
+
+// TUN 关闭后点要重新登录，而它原来的 SOCKS5 代理还占着端口：必须先关掉
+// 旧代理再 Connect，否则新登录会以「address already in use」失败。
+func TestTunOffReleasesSocksPortBeforeReconnect(t *testing.T) {
+	// 先拿一个空闲端口，再让接入点用它。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	conn := &fakeConnector{}
+	cfg := testConfig(model.AccessPoint{
+		ID: "a", Name: "A", Server: "a.example", Port: 443, Username: "u", InPool: false,
+		SocksPort: port,
+	})
+	cfg.Points[0].SocksPort = port // testConfig 会把 SocksPort 归零
+	m := newTestManager(t, conn.Connect, cfg)
+	m.Connect("a")
+	waitFor(t, "online", func() bool {
+		v, _ := m.View("a")
+		return v.State == StateOnline
+	})
+
+	// 交给 TUN：proxy 保留（改成 directDial），仍占着端口。
+	m.SetTunServed([]string{"a"})
+	m.mu.RLock()
+	bound := m.points["a"].proxy != nil
+	m.mu.RUnlock()
+	if !bound {
+		t.Fatal("TUN 接管后应保留 independent SOCKS proxy")
+	}
+
+	// 关闭 TUN：应关掉旧 proxy 并重新登录成功。
+	m.SetTunServed(nil)
+	waitFor(t, "online again after TUN off", func() bool {
+		v, _ := m.View("a")
+		return v.State == StateOnline
 	})
 }

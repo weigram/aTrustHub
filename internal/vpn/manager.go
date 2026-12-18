@@ -1464,6 +1464,10 @@ func (m *Manager) SetTunServed(ids []string) {
 	}
 	var work []handover
 	var reconnect []string
+	// Proxies of points that leave TUN service must be closed before their
+	// reconnect: they still hold their SOCKS5 port. Reusing it without
+	// closing them first failed the new login with "address already in use".
+	var proxyCloses []*proxy.Server
 
 	m.mu.Lock()
 	for _, id := range m.order {
@@ -1507,6 +1511,13 @@ func (m *Manager) SetTunServed(ids []string) {
 			ep.tunnelState = ""
 			ep.tunnelErr = ""
 			ep.tunnelFails = 0
+			// The TUN proxy is still bound to the point's SOCKS5 port: it was
+			// kept alive (switched to directDial) during TUN service. Close it
+			// now, before Connect() tries to bind the same port again.
+			if ep.proxy != nil {
+				proxyCloses = append(proxyCloses, ep.proxy)
+				ep.proxy = nil
+			}
 			if ep.state == StateOnline {
 				// Leave state non-online so Connect() does not skip it.
 				// (Connect() refuses both StateOnline and StateConnecting.)
@@ -1517,6 +1528,10 @@ func (m *Manager) SetTunServed(ids []string) {
 		}
 	}
 	m.mu.Unlock()
+
+	for _, p := range proxyCloses {
+		_ = p.Close()
+	}
 
 	for _, h := range work {
 		if h.proxy != nil {
