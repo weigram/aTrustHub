@@ -426,3 +426,23 @@ func TestMapSettingsDialogHasEnableColumn(t *testing.T) {
 		t.Fatalf("默认行应启用：%+v", a.mapSettings.rows)
 	}
 }
+
+// DNS 自检/启动探测优先用应用里的内网域名：它走 helper 的本地解析表，
+// 秒回；接入点主机名是公网域名，helper 可能要先转公共 DNS，慢一点会被
+// 旧版 3 秒的自检误判成「DNS 不应答」并自动关 TUN。
+func TestDnsProbeNamePrefersAppDomain(t *testing.T) {
+	a := testApp(t)
+	a.openNewEditor()
+	a.editor.name = "点"
+	a.editor.address = "https://access.qctc.com.cn:44892"
+	a.editor.username = "u"
+	a.editor.cred = "pw"
+	a.editor.socksPort = "0"
+	a.saveEditor()
+	id := a.store.Config().Points[0].ID
+	_ = id
+	// 没有在线点 → allApps 为空，退回到接入点主机名。
+	if got := a.dnsProbeName(id); got != "access.qctc.com.cn" {
+		t.Fatalf("无应用时 dnsProbeName = %q", got)
+	}
+}

@@ -702,10 +702,9 @@ func helperAnswersDNS(wait time.Duration, name string) bool {
 // "localhost" is useless here because the helper answers it from a builtin
 // table even when its tunnel resolution is broken.
 func (a *app) dnsProbeName(id string) string {
-	// 接入点自己的主机名一定能通过它解析，先用它，避不开时就退回应用域名。
-	if p := a.cfg.Find(id); p != nil && isProbeName(p.Server) {
-		return p.Server
-	}
+	// 先用该接入点应用里的内网域名：它走 helper 自己的解析表（本地），
+	// 秒回；接入点主机名是公网域名，helper 可能要先转给公共 DNS，
+	// 慢一点就被 3 秒的旧自检误判成「DNS 不应答」而自动关 TUN。
 	for _, entry := range a.allApps() {
 		if entry.PointID != id {
 			continue
@@ -715,6 +714,9 @@ func (a *app) dnsProbeName(id string) string {
 				return addr.Host
 			}
 		}
+	}
+	if p := a.cfg.Find(id); p != nil && isProbeName(p.Server) {
+		return p.Server
 	}
 	return "www.baidu.com"
 }
@@ -733,12 +735,15 @@ func isProbeName(host string) bool {
 
 // dnsQueryAnswers sends one A query to 127.0.0.1:53 and waits for any answer.
 func dnsQueryAnswers(name string) bool {
+	// A short per-attempt deadline so helperAnswersDNS can retry several
+	// times inside its wait budget instead of burning the whole budget on
+	// one slow lookup.
 	conn, err := net.DialTimeout("udp", "127.0.0.1:53", time.Second)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	query := buildAQuery(name)
 	if _, err := conn.Write(query); err != nil {
 		return false

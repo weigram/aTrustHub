@@ -424,34 +424,10 @@ func (a *app) start() {
 	// click happens to trigger a repaint.
 	go func() {
 		last := time.Now()
-		lastDNSCheck := time.Now()
-		dnsFails := 0
 		for range time.Tick(3 * time.Second) {
 			a.maybeRefreshTUN()
 			a.checkTunnels()
 			a.guardSystemProxy()
-			// TUN 把系统 DNS 指向自己；它一旦不应答，整台机器就上不了网。
-			// 连续两次检查失败就主动关掉 TUN，把网络还给系统。
-			if a.tunOn && time.Since(lastDNSCheck) > 20*time.Second {
-				lastDNSCheck = time.Now()
-				if a.tunPoints != "" {
-					name := a.dnsProbeName(firstPointID(a.tunPoints))
-					if helperAnswersDNS(3*time.Second, name) {
-						dnsFails = 0
-					} else {
-						dnsFails++
-						a.tunLogf("DNS 自检失败（%d/3，探测 %s）", dnsFails, name)
-						if dnsFails >= 3 {
-							dnsFails = 0
-							a.tunLogf("TUN 的 DNS 不再应答，自动关闭 TUN 以恢复系统网络")
-							go a.stopTUNSerialized()
-							a.win.Update(func() {
-								a.toast = "TUN 的 DNS 停止应答，已自动关闭 TUN 以恢复网络"
-							})
-						}
-					}
-				}
-			}
 			if time.Since(last) > 60*time.Second {
 				last = time.Now()
 				a.tunLogf("巡检：on=%v pending=%v 已建=%q 当前=%q", a.tunOn, a.tunPending, a.tunPoints, a.onlineSnapshot())
