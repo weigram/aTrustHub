@@ -324,13 +324,18 @@ func (a *app) startGlobalTUN(id string) {
 		})
 		return
 	}
+	// "已建" must be what the helper actually loaded — the points in cfg — not
+	// a fresh online snapshot: a point that logs in between tunConfigFor() and
+	// here would otherwise be assumed built and never added (its domain table
+	// missing → its apps' domains fail to resolve).
+	built := builtTunPoints(cfg)
 	a.win.Update(func() {
 		a.tunOn = true
 		a.tunID = id
 		a.tunPID = pid
 		a.tunWanted = true
 		a.tunPending = false
-		a.tunPoints = a.onlineSnapshot()
+		a.tunPoints = built
 		a.tunMirror()
 	})
 	succeeded = true
@@ -348,6 +353,21 @@ func (a *app) startGlobalTUN(id string) {
 	a.mgr.SetTunServed(served)
 	a.tunLogf("TUN 已接管 %d 个接入点，应用侧代理改走系统路由", len(served))
 	a.persistTunState(true, id)
+}
+
+// builtTunPoints returns the comma-joined IDs of the points in cfg — the set
+// the helper was actually started with. ClientData is <dir>/atrust/<id>.json.
+func builtTunPoints(cfg tunConfigFile) string {
+	ids := make([]string, 0, len(cfg.Points))
+	for _, p := range cfg.Points {
+		base := filepath.Base(p.ClientData)
+		id := strings.TrimSuffix(base, ".json")
+		if id != "" && id != "." && id != "/" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 // onlineSnapshot is the set of access points the TUN helper was built for. It

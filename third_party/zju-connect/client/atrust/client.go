@@ -74,6 +74,11 @@ type Client struct {
 	NodeGroups       map[string]NodeGroup
 	BestNodes        map[string]string
 	BestNodesRWMutex sync.RWMutex
+	// badNodes are node addresses that answered a TCP ping but not the tunnel
+	// handshake (a gateway can list an HTTP-only portal among its nodes). They
+	// are left out of later best-node picks so a periodic re-probe does not
+	// put the tunnel back on a node that only speaks HTTP.
+	badNodes map[string]bool
 
 	ipMu sync.RWMutex
 	ip   net.IP // Client IP
@@ -489,7 +494,7 @@ func (c *Client) Setup(options SetupOptions) ([]byte, error) {
 
 	log.DebugPrintf("SID: %s, DeviceID: %s, ConnectionID: %s, SignKey: %s", c.SID, c.DeviceID, c.ConnectionID, c.SignKey)
 
-	c.BestNodes = getBestNodes(c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+	c.BestNodes = getBestNodes(c.filteredNodeGroups(), c.underlayDialer.DialContext, c.tlsKeyLogWriter)
 
 	err = c.getIP()
 	if err != nil {
@@ -533,4 +538,37 @@ func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, e
 func buildConnectionID(deviceID string) string {
 	sum := md5.Sum([]byte(deviceID))
 	return fmt.Sprintf("%X-%d", sum, time.Now().UnixMicro())
+}
+
+// filteredNodeGroups returns NodeGroups with known non-tunnel nodes removed
+// (see badNodes). If that would leave a group empty, the original list is
+// kept so there is still something to try.
+func (c *Client) filteredNodeGroups() map[string]NodeGroup {
+	c.BestNodesRWMutex.RLock()
+	bad := c.badNodes
+	c.BestNodesRWMutex.RUnlock()
+	if len(bad) == 0 {
+		return c.NodeGroups
+	}
+	out := make(map[string]NodeGroup, len(c.NodeGroups))
+	for g, ng := range c.NodeGroups {
+		wan := make([]string, 0, len(ng.WAN))
+		for _, n := range ng.WAN {
+			if !bad[n] {
+				wan = append(wan, n)
+			}
+		}
+		lan := make([]string, 0, len(ng.LAN))
+		for _, n := range ng.LAN {
+			if !bad[n] {
+				lan = append(lan, n)
+			}
+		}
+		if len(wan) == 0 && len(lan) == 0 {
+			out[g] = ng
+			continue
+		}
+		out[g] = NodeGroup{WAN: wan, LAN: lan}
+	}
+	return out
 }

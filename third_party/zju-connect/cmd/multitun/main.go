@@ -631,11 +631,6 @@ func answerProbe(h *hub, id, name, addr string) probeResult {
 		res.Error = "地址无效：" + err.Error()
 		return res
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		res.Error = "保活探测只支持 IP 地址"
-		return res
-	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port <= 0 || port > 65535 {
 		res.Error = "端口无效"
@@ -643,6 +638,19 @@ func answerProbe(h *hub, id, name, addr string) probeResult {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
+	ip := net.ParseIP(host)
+	if ip == nil {
+		// Domain resource (for example gitlab.qctc.com.cn → 10.18.11.3): ask
+		// the point's own resolver, the same answer a browser would get.
+		pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
+		resolved, rerr := resolvePointHost(pctx, p, host)
+		pcancel()
+		if rerr != nil {
+			res.Error = "域名解析失败：" + rerr.Error()
+			return res
+		}
+		ip = resolved
+	}
 	conn, err := p.stack.DialTCP(ctx, &net.TCPAddr{IP: ip, Port: port})
 	if err != nil {
 		if errors.Is(err, client.ErrResourceNotFound) {
@@ -679,6 +687,31 @@ func answerProbe(h *hub, id, name, addr string) probeResult {
 	res.OK = true
 	res.MS = time.Since(start).Milliseconds()
 	return res
+}
+
+// resolvePointHost resolves name through the point's own DNS server and returns
+// the first IPv4 answer. A domain resource whose address table maps the name
+// to an internal IP (e.g. gitlab.qctc.com.cn → 10.18.11.3) is answered from
+// that table without any network round trip.
+func resolvePointHost(ctx context.Context, p *point, name string) (net.IP, error) {
+	if p == nil || p.dns == nil {
+		return nil, errors.New("DNS 解析器未就绪")
+	}
+	q := new(dns.Msg)
+	q.SetQuestion(dns.Fqdn(name), dns.TypeA)
+	reply, err := p.dns.HandleDnsMsg(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if reply == nil {
+		return nil, errors.New("没有 DNS 应答")
+	}
+	for _, rr := range reply.Answer {
+		if a, ok := rr.(*dns.A); ok && a.A != nil {
+			return a.A, nil
+		}
+	}
+	return nil, fmt.Errorf("没有 %s 的 A 记录", name)
 }
 
 // dnsProber is implemented by a point's DNS server (service.DNSServer): the
@@ -775,33 +808,81 @@ func (m *multiDNS) snapshot() []zcdns.LocalServer {
 
 func (m *multiDNS) HandleDnsMsg(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	list := m.snapshot()
+	name := ""
 	if len(msg.Question) > 0 {
-		name := msg.Question[0].Name
-		// Public names never wait for a tunnel lookup: that lookup can hang,
-		// and while it hangs every browser request looks like a dead network.
-		if !m.isInternal(name) {
-			// Only take a real answer: NXDOMAIN here may just mean the name is
-			// internal to a point, and the point resolvers come next.
-			if reply, err := forwardUpstream(ctx, msg); err == nil && reply != nil && len(reply.Answer) > 0 {
+		name = msg.Question[0].Name
+	}
+	// A name that belongs to a point's own domain table is answered from that
+	// table: no network involved, so ask the point resolvers directly.
+	if name != "" && m.isInternal(name) {
+		for _, s := range list {
+			if reply, err := s.HandleDnsMsg(ctx, msg); err == nil && reply != nil && len(reply.Answer) > 0 {
 				return reply, nil
 			}
 		}
 	}
-	for _, s := range list {
-		reply, err := s.HandleDnsMsg(ctx, msg)
-		if err == nil && reply != nil && len(reply.Answer) > 0 {
+	// Everything else: the public resolvers (straight over the underlay) and
+	// the points' own resolvers (through the tunnel) are raced in parallel and
+	// the first real answer wins. Running them one after another made each
+	// lookup cost the slowest path: a dead or blocked public resolver spent
+	// its 2s timeout per server before the tunnel resolver got a chance, and
+	// the client (a 5s DNS timeout) gave up first — while TUN was on that
+	// looked like "the whole computer has no internet".
+	if len(list) == 0 {
+		if reply, err := forwardUpstream(ctx, msg); err == nil && reply != nil {
 			return reply, nil
 		}
+		return nil, fmt.Errorf("no resolver")
 	}
-	// Not an internal name: resolve it on the underlay. Going through a point's
-	// resolver here used to make ordinary sites (百度、知乎…) fail while TUN was
-	// on, because nothing outside the VPN could answer.
-	if reply, err := forwardUpstream(ctx, msg); err == nil {
-		return reply, nil
+	return raceResolvers(ctx, msg, list)
+}
+
+// raceResolvers runs the public DNS servers and every point resolver at the
+// same time and returns the first reply that carries an answer. If nothing
+// answers before ctx ends, the first point resolver's reply (or its error) is
+// returned so the caller still gets something to show.
+func raceResolvers(ctx context.Context, msg *dns.Msg, list []zcdns.LocalServer) (*dns.Msg, error) {
+	type result struct {
+		reply *dns.Msg
+		err   error
 	}
-	// Nothing internal answered: let the first resolver forward upstream.
-	if len(list) > 0 {
-		return list[0].HandleDnsMsg(ctx, msg)
+	out := make(chan result, len(list)+1)
+	for _, s := range list {
+		s := s
+		go func() {
+			reply, err := s.HandleDnsMsg(ctx, msg)
+			select {
+			case out <- result{reply, err}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+	go func() {
+		reply, err := forwardUpstream(ctx, msg)
+		select {
+		case out <- result{reply, err}:
+		case <-ctx.Done():
+		}
+	}()
+	var first *result
+	for i := 0; i < len(list)+1; i++ {
+		select {
+		case r := <-out:
+			if r.reply != nil && len(r.reply.Answer) > 0 {
+				return r.reply, nil
+			}
+			if first == nil {
+				first = &r
+			}
+		case <-ctx.Done():
+			if first != nil {
+				return first.reply, first.err
+			}
+			return nil, ctx.Err()
+		}
+	}
+	if first != nil {
+		return first.reply, first.err
 	}
 	return nil, fmt.Errorf("no resolver")
 }
@@ -810,16 +891,43 @@ func (m *multiDNS) HandleDnsMsg(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 var publicDNS = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"}
 
 // forwardUpstream resolves a name outside the VPN, straight over the underlay.
+// All public DNS servers are asked at once, so one unreachable server costs
+// nothing: the first reply that arrives is used, and the slow servers only cap
+// the wait (1.5s) instead of adding up 2s each in turn.
 func forwardUpstream(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
-	q := msg.Copy()
-	client := &dns.Client{Timeout: 2 * time.Second}
+	type result struct {
+		reply *dns.Msg
+		err   error
+	}
+	out := make(chan result, len(publicDNS))
 	for _, addr := range publicDNS {
-		reply, _, err := client.ExchangeContext(ctx, q, addr)
-		if err == nil && reply != nil {
-			return reply, nil
+		addr := addr
+		go func() {
+			q := msg.Copy()
+			client := &dns.Client{Timeout: 1500 * time.Millisecond}
+			reply, _, err := client.ExchangeContext(ctx, q, addr)
+			out <- result{reply, err}
+		}()
+	}
+	var lastErr error
+	for i := 0; i < len(publicDNS); i++ {
+		select {
+		case r := <-out:
+			if r.err == nil && r.reply != nil {
+				return r.reply, nil
+			}
+			lastErr = r.err
+		case <-ctx.Done():
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
 		}
 	}
-	return nil, fmt.Errorf("no public resolver answered")
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no public resolver answered")
+	}
+	return nil, lastErr
 }
 
 func (m *multiDNS) CheckDnsHijack(dstIP net.IP) bool { return true }

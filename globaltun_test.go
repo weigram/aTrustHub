@@ -446,3 +446,19 @@ func TestDnsProbeNamePrefersAppDomain(t *testing.T) {
 		t.Fatalf("无应用时 dnsProbeName = %q", got)
 	}
 }
+
+// 「已建」快照必须是 helper 真正加载的接入点（cfg.Points），不能是启动完成后
+// 再取一次的在线快照：两者之间刚好登录的接入点会被误认为已建，永远不被加进
+// TUN，它的内网域名表也就不会出现在 helper 里（域名解析失败）。
+func TestBuiltTunPointsFromConfig(t *testing.T) {
+	cfg := tunConfigFile{Points: []tunPointConfig{
+		{Name: "公司服务器", ClientData: "/x/atrust/80632fa03a78.json"},
+		{Name: "公司18L", ClientData: "/x/atrust/1cef2d0e6d2c.json"},
+	}}
+	if got := builtTunPoints(cfg); got != "1cef2d0e6d2c,80632fa03a78" {
+		t.Fatalf("builtTunPoints = %q", got)
+	}
+	if got := builtTunPoints(tunConfigFile{}); got != "" {
+		t.Fatalf("空配置应为空串，得到 %q", got)
+	}
+}

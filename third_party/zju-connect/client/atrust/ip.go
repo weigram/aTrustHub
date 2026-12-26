@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/mythologyli/zju-connect/log"
@@ -82,9 +83,10 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 
 func (c *Client) getIP() error {
 	addr := c.BestNodes[c.MajorNodeGroup]
+	group := c.MajorNodeGroup
 	if addr == "" {
-		for _, node := range c.BestNodes {
-			addr = node
+		for g, node := range c.BestNodes {
+			addr, group = node, g
 			break
 		}
 	}
@@ -92,11 +94,71 @@ func (c *Client) getIP() error {
 		return fmt.Errorf("no reachable node for ip request")
 	}
 
+	// The best-scoring node is a plain TCP-latency pick. A gateway can list an
+	// HTTP-only address among its node addresses (for example the portal on
+	// :44892); TCP connects fine but the binary handshake comes back as
+	// HTTP (“48 54” = "HT"), which used to fail the whole login. Try the best
+	// node first, then the rest of the same node group until one answers like
+	// a real tunnel node.
+	candidates := []string{addr}
+	seen := map[string]bool{addr: true}
+	if group != "" {
+		if ng, ok := c.NodeGroups[group]; ok {
+			for _, n := range append(append([]string{}, ng.WAN...), ng.LAN...) {
+				if !seen[n] {
+					seen[n] = true
+					candidates = append(candidates, n)
+				}
+			}
+		}
+	}
+	var firstErr error
+	for i, cand := range candidates {
+		ip, err := c.requestIP(cand)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if isTunnelProtocolMismatch(err) {
+				// This node answered TCP but not like a tunnel node; keep it
+				// out of future best-node picks.
+				c.BestNodesRWMutex.Lock()
+				if c.badNodes == nil {
+					c.badNodes = map[string]bool{}
+				}
+				c.badNodes[cand] = true
+				c.BestNodesRWMutex.Unlock()
+			}
+			if i+1 < len(candidates) {
+				log.Printf("IP tunnel node %s failed (%v); trying next node", cand, err)
+			}
+			continue
+		}
+		c.setIP(ip)
+		if group != "" && cand != addr {
+			c.BestNodesRWMutex.Lock()
+			c.BestNodes[group] = cand
+			c.BestNodesRWMutex.Unlock()
+		}
+		log.Printf("Received IP: %s", ip.String())
+		return nil
+	}
+	return firstErr
+}
+
+// isTunnelProtocolMismatch reports whether err is the node answering with
+// something other than the binary tunnel protocol (e.g. an HTTP portal).
+func isTunnelProtocolMismatch(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unexpected IP tunnel auth method response")
+}
+
+// requestIP asks one node address for the client's virtual IP.
+func (c *Client) requestIP(addr string) (net.IP, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", addr, tunnelTLSConfig(c.tlsKeyLogWriter))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func(conn *tls.Conn) {
 		_ = conn.Close()
@@ -104,21 +166,15 @@ func (c *Client) getIP() error {
 
 	authPayload, err := json.Marshal(authRequestSID{Sid: c.SID})
 	if err != nil {
-		return fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
+		return nil, fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
 	}
 	msg := wrapAuthReqData(authPayload, 1)
 	if _, err := conn.Write(msg); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
+		return nil, err
 	}
-	ip, err := readIPTunnelResponses(conn)
-	if err != nil {
-		return err
-	}
-	c.setIP(ip)
-	log.Printf("Received IP: %s", ip.String())
-	return nil
+	return readIPTunnelResponses(conn)
 }
